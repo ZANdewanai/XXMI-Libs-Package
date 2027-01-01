@@ -789,7 +789,7 @@ void Overlay::DrawOverlay(void)
 	Profiling::State profiling_state;
 	HRESULT hr;
 
-	if (G->hunting != HUNTING_MODE_ENABLED && !has_notice && Profiling::mode == Profiling::Mode::NONE && !HashPicker::HasResults())
+	if (G->hunting != HUNTING_MODE_ENABLED && !has_notice && Profiling::mode == Profiling::Mode::NONE)
 		return;
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -847,7 +847,7 @@ void Overlay::DrawOverlay(void)
 			if (Profiling::mode != Profiling::Mode::NONE)
 				DrawProfiling(&y);
 
-			if (HashPicker::HasResults()) {
+			if (G->hunting == HUNTING_MODE_ENABLED && HashPicker::HasResults()) {
 				const auto& hits = HashPicker::GetHits();
 				const int idx = HashPicker::GetSelectedIndex();
 				const PickedDrawInfo* hit = HashPicker::GetSelectedHit();
@@ -932,8 +932,8 @@ void Overlay::DrawOverlay(void)
 					const float pad = 8.0f;
 					const float box_w = max_w + pad * 2.0f;
 					const float box_h = line_h * (float)lines.size() + pad * 2.0f;
-					const float box_x = (float)mResolution.x - box_w - 16.0f;
-					const float box_y = 60.0f;
+					const float box_x = ((float)mResolution.x - box_w) * 0.5f;
+					const float box_y = (float)mResolution.y * 0.045f;
 					DrawRectangle(box_x, box_y, box_w, box_h, 0.0f, 0.0f, 0.0f, 0.72f);
 					float ly = box_y + pad;
 					for (size_t i = 0; i < lines.size(); ++i) {

@@ -71,6 +71,8 @@ namespace HashPicker
 
 	// Per-frame & per-draw hooks
 	void OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, UINT backbuffer_w, UINT backbuffer_h);
+	void CompositeOutline(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swap_chain);
+	void DrawMaskForHighlight(ID3D11Device* device, ID3D11DeviceContext* context, const DrawContext& data);
 	void BeginDraw(
 		ID3D11Device* device,
 		ID3D11DeviceContext* context,

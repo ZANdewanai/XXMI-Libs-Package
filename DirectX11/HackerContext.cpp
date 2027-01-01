@@ -1116,9 +1116,9 @@ out_profile:
 			mCurrentVertexBuffers,
 			D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
 			data.pick_scope);
-	} else if (G->hunting == HUNTING_MODE_ENABLED && !data.oldPixelShader && G->mPinkingShader &&
+	} else if (G->hunting == HUNTING_MODE_ENABLED && !data.call_info.skip &&
 		HashPicker::ShouldHighlightDraw(mCurrentVertexShader, mCurrentPixelShader, mCurrentIndexBuffer)) {
-		data.oldPixelShader = SwitchPSShader(G->mPinkingShader);
+		HashPicker::DrawMaskForHighlight(mHackerDevice->GetPassThroughOrigDevice1(), _orig, data);
 	}
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)

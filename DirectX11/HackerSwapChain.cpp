@@ -294,6 +294,10 @@ void HackerSwapChain::RunFrameActions()
 				mHackerContext->GetPassThroughOrigContext1(),
 				sd.BufferDesc.Width,
 				sd.BufferDesc.Height);
+			HashPicker::CompositeOutline(
+				mHackerDevice->GetPassThroughOrigDevice1(),
+				mHackerContext->GetPassThroughOrigContext1(),
+				_orig);
 		}
 	}
 

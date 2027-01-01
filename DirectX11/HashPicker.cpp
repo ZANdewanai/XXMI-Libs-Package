@@ -7,6 +7,7 @@
 #include "globals.h"
 #include "log.h"
 
+#include <d3dcompiler.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -748,5 +749,381 @@ namespace HashPicker
 			scope.orig_rs = nullptr;
 		}
 		scope.active = false;
+	}
+
+	namespace
+	{
+		ID3D11Texture2D* g_mask_tex = nullptr;
+		ID3D11RenderTargetView* g_mask_rtv = nullptr;
+		ID3D11ShaderResourceView* g_mask_srv = nullptr;
+		ID3D11PixelShader* g_mask_ps = nullptr;
+		ID3D11VertexShader* g_outline_vs = nullptr;
+		ID3D11PixelShader* g_outline_ps = nullptr;
+		ID3D11BlendState* g_mask_blend = nullptr;
+		ID3D11BlendState* g_outline_blend = nullptr;
+		ID3D11DepthStencilState* g_outline_ds = nullptr;
+		ID3D11RasterizerState* g_outline_rs = nullptr;
+		ID3D11Buffer* g_outline_cb = nullptr;
+		UINT g_mask_w = 0;
+		UINT g_mask_h = 0;
+		bool g_outline_shaders_failed = false;
+		bool g_mask_has_draws = false;
+
+		void ReleaseOutlineMask()
+		{
+			if (g_mask_srv) { g_mask_srv->Release(); g_mask_srv = nullptr; }
+			if (g_mask_rtv) { g_mask_rtv->Release(); g_mask_rtv = nullptr; }
+			if (g_mask_tex) { g_mask_tex->Release(); g_mask_tex = nullptr; }
+			g_mask_w = 0;
+			g_mask_h = 0;
+			g_mask_has_draws = false;
+		}
+
+		bool EnsureOutlineResources(ID3D11Device* device, UINT width, UINT height)
+		{
+			if (!device || width == 0 || height == 0 || g_outline_shaders_failed)
+				return false;
+
+			if (!g_mask_ps || !g_outline_vs || !g_outline_ps) {
+				const char* mask_ps_hlsl =
+					"float4 main() : SV_Target0 { return float4(1.0, 0.0, 0.0, 1.0); }\n";
+				const char* outline_vs_hlsl =
+					"struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+					"VSOut main(uint id : SV_VertexID) {\n"
+					"    VSOut o;\n"
+					"    float2 uv = float2((id << 1) & 2, id & 2);\n"
+					"    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+					"    o.uv = uv;\n"
+					"    return o;\n"
+					"}\n";
+				// Adapted from OverworldMarkers_Outline_PS.hlsl: 5x5 anti-aliased edge detect + subtle interior tint.
+				const char* outline_ps_hlsl =
+					"cbuffer FlipCB : register(b0) { float g_flip_y; float3 _pad; };\n"
+					"Texture2D<float> MaskTex : register(t0);\n"
+					"struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+					"float4 main(VSOut input) : SV_Target0 {\n"
+					"    uint mw = 0u, mh = 0u;\n"
+					"    MaskTex.GetDimensions(mw, mh);\n"
+					"    if (mw == 0u || mh == 0u) discard;\n"
+					"    float sy = (g_flip_y > 0.5) ? (1.0 - input.uv.y) : input.uv.y;\n"
+					"    int2 p = int2(clamp(int(input.uv.x * float(mw)), 0, int(mw) - 1),\n"
+					"                  clamp(int(sy * float(mh)), 0, int(mh) - 1));\n"
+					"    float center = MaskTex.Load(int3(p, 0));\n"
+					"    float ring = 0.0;\n"
+					"    float hits = 0.0;\n"
+					"    [unroll]\n"
+					"    for (int dy = -2; dy <= 2; ++dy) {\n"
+					"        [unroll]\n"
+					"        for (int dx = -2; dx <= 2; ++dx) {\n"
+					"            if (dx == 0 && dy == 0) continue;\n"
+					"            int nx = clamp(p.x + dx, 0, int(mw) - 1);\n"
+					"            int ny = clamp(p.y + dy, 0, int(mh) - 1);\n"
+					"            float v = MaskTex.Load(int3(nx, ny, 0));\n"
+					"            if (v > 0.5) {\n"
+					"                float d = length(float2(float(dx), float(dy)));\n"
+					"                ring = max(ring, saturate(1.0 - max(d - 0.85, 0.0) / 1.45));\n"
+					"                if (abs(dx) <= 1 && abs(dy) <= 1) hits += 1.0;\n"
+					"            }\n"
+					"        }\n"
+					"    }\n"
+					"    float inner_fill = max(step(0.5, center), smoothstep(6.0, 8.0, hits));\n"
+					"    float edge_alpha = (1.0 - inner_fill) * smoothstep(0.08, 0.72, ring) * 0.95;\n"
+					"    float fill_alpha = inner_fill * 0.09;\n"
+					"    float alpha = max(edge_alpha, fill_alpha);\n"
+					"    if (alpha <= 0.01) discard;\n"
+					"    return float4(0.0, 0.95, 1.0, alpha);\n"
+					"}\n";
+
+				ID3DBlob* blob = nullptr;
+				HRESULT hr = D3DCompile(mask_ps_hlsl, std::strlen(mask_ps_hlsl), "HP_MaskPS", nullptr, nullptr, "main", "ps_4_0", 0, 0, &blob, nullptr);
+				if (FAILED(hr) || !blob || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_mask_ps))) {
+					if (blob) blob->Release();
+					g_outline_shaders_failed = true;
+					return false;
+				}
+				blob->Release();
+
+				blob = nullptr;
+				hr = D3DCompile(outline_vs_hlsl, std::strlen(outline_vs_hlsl), "HP_OutlineVS", nullptr, nullptr, "main", "vs_4_0", 0, 0, &blob, nullptr);
+				if (FAILED(hr) || !blob || FAILED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_outline_vs))) {
+					if (blob) blob->Release();
+					g_outline_shaders_failed = true;
+					return false;
+				}
+				blob->Release();
+
+				blob = nullptr;
+				hr = D3DCompile(outline_ps_hlsl, std::strlen(outline_ps_hlsl), "HP_OutlinePS", nullptr, nullptr, "main", "ps_4_0", 0, 0, &blob, nullptr);
+				if (FAILED(hr) || !blob || FAILED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_outline_ps))) {
+					if (blob) blob->Release();
+					g_outline_shaders_failed = true;
+					return false;
+				}
+				blob->Release();
+
+				D3D11_BLEND_DESC mbd = {};
+				mbd.RenderTarget[0].BlendEnable = FALSE;
+				mbd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED;
+				device->CreateBlendState(&mbd, &g_mask_blend);
+
+				D3D11_BLEND_DESC obd = {};
+				obd.RenderTarget[0].BlendEnable = TRUE;
+				obd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+				obd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+				obd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+				obd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+				obd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+				obd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+				obd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+				device->CreateBlendState(&obd, &g_outline_blend);
+
+				D3D11_DEPTH_STENCIL_DESC dsd = {};
+				dsd.DepthEnable = FALSE;
+				dsd.StencilEnable = FALSE;
+				device->CreateDepthStencilState(&dsd, &g_outline_ds);
+
+				D3D11_RASTERIZER_DESC rsd = {};
+				rsd.FillMode = D3D11_FILL_SOLID;
+				rsd.CullMode = D3D11_CULL_NONE;
+				rsd.DepthClipEnable = FALSE;
+				rsd.ScissorEnable = FALSE;
+				device->CreateRasterizerState(&rsd, &g_outline_rs);
+
+				D3D11_BUFFER_DESC cbd = {};
+				cbd.ByteWidth = 16;
+				cbd.Usage = D3D11_USAGE_DEFAULT;
+				cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+				device->CreateBuffer(&cbd, nullptr, &g_outline_cb);
+			}
+
+			if (!g_mask_tex || g_mask_w != width || g_mask_h != height) {
+				ReleaseOutlineMask();
+				D3D11_TEXTURE2D_DESC td = {};
+				td.Width = width;
+				td.Height = height;
+				td.MipLevels = 1;
+				td.ArraySize = 1;
+				td.Format = DXGI_FORMAT_R8_UNORM;
+				td.SampleDesc.Count = 1;
+				td.Usage = D3D11_USAGE_DEFAULT;
+				td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+				if (FAILED(device->CreateTexture2D(&td, nullptr, &g_mask_tex)) || !g_mask_tex)
+					return false;
+				if (FAILED(device->CreateRenderTargetView(g_mask_tex, nullptr, &g_mask_rtv)) || !g_mask_rtv) {
+					ReleaseOutlineMask();
+					return false;
+				}
+				if (FAILED(device->CreateShaderResourceView(g_mask_tex, nullptr, &g_mask_srv)) || !g_mask_srv) {
+					ReleaseOutlineMask();
+					return false;
+				}
+				g_mask_w = width;
+				g_mask_h = height;
+			}
+			return (g_mask_rtv && g_mask_srv && g_mask_ps && g_outline_vs && g_outline_ps);
+		}
+	}
+
+	void DrawMaskForHighlight(ID3D11Device* device, ID3D11DeviceContext* context, const DrawContext& data)
+	{
+		if (!device || !context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+			return;
+		if (g_bb_width == 0 || g_bb_height == 0)
+			return;
+		if (!EnsureOutlineResources(device, g_bb_width, g_bb_height))
+			return;
+
+		ID3D11RenderTargetView* orig_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+		ID3D11DepthStencilView* orig_dsv = nullptr;
+		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, orig_rtvs, &orig_dsv);
+
+		ID3D11BlendState* orig_blend = nullptr;
+		FLOAT orig_bf[4] = {};
+		UINT orig_sm = 0;
+		context->OMGetBlendState(&orig_blend, orig_bf, &orig_sm);
+
+		ID3D11PixelShader* orig_ps = nullptr;
+		ID3D11ClassInstance* orig_ci[16] = {};
+		UINT orig_ci_count = 16;
+		context->PSGetShader(&orig_ps, orig_ci, &orig_ci_count);
+
+		ID3D11DepthStencilView* use_dsv = nullptr;
+		if (orig_dsv) {
+			ID3D11Resource* dres = nullptr;
+			orig_dsv->GetResource(&dres);
+			if (dres) {
+				ID3D11Texture2D* dtex = nullptr;
+				if (SUCCEEDED(dres->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&dtex)) && dtex) {
+					D3D11_TEXTURE2D_DESC ddesc = {};
+					dtex->GetDesc(&ddesc);
+					if (ddesc.Width == g_mask_w && ddesc.Height == g_mask_h && ddesc.SampleDesc.Count == 1)
+						use_dsv = orig_dsv;
+					dtex->Release();
+				}
+				dres->Release();
+			}
+		}
+
+		context->OMSetRenderTargets(1, &g_mask_rtv, use_dsv);
+		context->OMSetBlendState(g_mask_blend, nullptr, 0xFFFFFFFF);
+		context->PSSetShader(g_mask_ps, nullptr, 0);
+
+		const DrawCallInfo& ci = data.call_info;
+		switch (ci.type) {
+		case DrawCall::DrawIndexed:
+			context->DrawIndexed(ci.IndexCount, ci.FirstIndex, (INT)ci.FirstVertex);
+			g_mask_has_draws = true;
+			break;
+		case DrawCall::Draw:
+			context->Draw(ci.VertexCount, ci.FirstVertex);
+			g_mask_has_draws = true;
+			break;
+		case DrawCall::DrawIndexedInstanced:
+			context->DrawIndexedInstanced(ci.IndexCount, ci.InstanceCount, ci.FirstIndex, (INT)ci.FirstVertex, ci.FirstInstance);
+			g_mask_has_draws = true;
+			break;
+		case DrawCall::DrawInstanced:
+			context->DrawInstanced(ci.VertexCount, ci.InstanceCount, ci.FirstVertex, ci.FirstInstance);
+			g_mask_has_draws = true;
+			break;
+		default:
+			break;
+		}
+
+		context->PSSetShader(orig_ps, orig_ci, orig_ci_count);
+		context->OMSetBlendState(orig_blend, orig_bf, orig_sm);
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, orig_rtvs, orig_dsv);
+
+		for (UINT i = 0; i < orig_ci_count; ++i) {
+			if (orig_ci[i]) orig_ci[i]->Release();
+		}
+		if (orig_ps) orig_ps->Release();
+		if (orig_blend) orig_blend->Release();
+		if (orig_dsv) orig_dsv->Release();
+		for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			if (orig_rtvs[i]) orig_rtvs[i]->Release();
+		}
+	}
+
+	void CompositeOutline(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swap_chain)
+	{
+		if (!g_mask_has_draws || !g_mask_rtv || !g_mask_srv || !device || !context || !swap_chain)
+			return;
+		if (G->hunting != HUNTING_MODE_ENABLED) {
+			const float clear_col[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			context->ClearRenderTargetView(g_mask_rtv, clear_col);
+			g_mask_has_draws = false;
+			return;
+		}
+
+		ID3D11Texture2D* backbuffer = nullptr;
+		if (FAILED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backbuffer)) || !backbuffer)
+			return;
+
+		ID3D11RenderTargetView* bb_rtv = nullptr;
+		if (FAILED(device->CreateRenderTargetView(backbuffer, nullptr, &bb_rtv)) || !bb_rtv) {
+			backbuffer->Release();
+			return;
+		}
+		backbuffer->Release();
+
+		ID3D11RenderTargetView* orig_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+		ID3D11DepthStencilView* orig_dsv = nullptr;
+		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, orig_rtvs, &orig_dsv);
+
+		D3D11_VIEWPORT orig_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+		UINT orig_vp_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+		context->RSGetViewports(&orig_vp_count, orig_vps);
+
+		D3D11_PRIMITIVE_TOPOLOGY orig_topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		context->IAGetPrimitiveTopology(&orig_topo);
+		ID3D11InputLayout* orig_il = nullptr;
+		context->IAGetInputLayout(&orig_il);
+
+		ID3D11VertexShader* orig_vs = nullptr;
+		ID3D11ClassInstance* orig_vci[16] = {};
+		UINT orig_vci_count = 16;
+		context->VSGetShader(&orig_vs, orig_vci, &orig_vci_count);
+
+		ID3D11PixelShader* orig_ps = nullptr;
+		ID3D11ClassInstance* orig_pci[16] = {};
+		UINT orig_pci_count = 16;
+		context->PSGetShader(&orig_ps, orig_pci, &orig_pci_count);
+
+		ID3D11ShaderResourceView* orig_srv0 = nullptr;
+		context->PSGetShaderResources(0, 1, &orig_srv0);
+
+		ID3D11Buffer* orig_cb0 = nullptr;
+		context->PSGetConstantBuffers(0, 1, &orig_cb0);
+
+		ID3D11BlendState* orig_blend = nullptr;
+		FLOAT orig_bf[4] = {};
+		UINT orig_sm = 0;
+		context->OMGetBlendState(&orig_blend, orig_bf, &orig_sm);
+
+		ID3D11DepthStencilState* orig_ds = nullptr;
+		UINT orig_sr = 0;
+		context->OMGetDepthStencilState(&orig_ds, &orig_sr);
+
+		ID3D11RasterizerState* orig_rs = nullptr;
+		context->RSGetState(&orig_rs);
+
+		if (g_outline_cb) {
+			const float flip_data[4] = { g_flip_y ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+			context->UpdateSubresource(g_outline_cb, 0, nullptr, flip_data, 0, 0);
+		}
+
+		D3D11_VIEWPORT vp = {};
+		vp.Width = (FLOAT)g_mask_w;
+		vp.Height = (FLOAT)g_mask_h;
+		vp.MaxDepth = 1.0f;
+
+		context->OMSetRenderTargets(1, &bb_rtv, nullptr);
+		context->RSSetViewports(1, &vp);
+		context->RSSetState(g_outline_rs);
+		context->OMSetDepthStencilState(g_outline_ds, 0);
+		context->OMSetBlendState(g_outline_blend, nullptr, 0xFFFFFFFF);
+		context->IASetInputLayout(nullptr);
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		context->VSSetShader(g_outline_vs, nullptr, 0);
+		context->PSSetShader(g_outline_ps, nullptr, 0);
+		context->PSSetConstantBuffers(0, 1, &g_outline_cb);
+		context->PSSetShaderResources(0, 1, &g_mask_srv);
+		context->Draw(3, 0);
+
+		ID3D11ShaderResourceView* null_srv = nullptr;
+		context->PSSetShaderResources(0, 1, &null_srv);
+
+		context->RSSetState(orig_rs);
+		context->OMSetDepthStencilState(orig_ds, orig_sr);
+		context->OMSetBlendState(orig_blend, orig_bf, orig_sm);
+		context->PSSetConstantBuffers(0, 1, &orig_cb0);
+		context->PSSetShaderResources(0, 1, &orig_srv0);
+		context->PSSetShader(orig_ps, orig_pci, orig_pci_count);
+		context->VSSetShader(orig_vs, orig_vci, orig_vci_count);
+		context->IASetInputLayout(orig_il);
+		context->IASetPrimitiveTopology(orig_topo);
+		context->RSSetViewports(orig_vp_count, orig_vps);
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, orig_rtvs, orig_dsv);
+
+		const float clear_col[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		context->ClearRenderTargetView(g_mask_rtv, clear_col);
+		g_mask_has_draws = false;
+
+		if (orig_rs) orig_rs->Release();
+		if (orig_ds) orig_ds->Release();
+		if (orig_blend) orig_blend->Release();
+		if (orig_cb0) orig_cb0->Release();
+		if (orig_srv0) orig_srv0->Release();
+		for (UINT i = 0; i < orig_pci_count; ++i) { if (orig_pci[i]) orig_pci[i]->Release(); }
+		if (orig_ps) orig_ps->Release();
+		for (UINT i = 0; i < orig_vci_count; ++i) { if (orig_vci[i]) orig_vci[i]->Release(); }
+		if (orig_vs) orig_vs->Release();
+		if (orig_il) orig_il->Release();
+		if (orig_dsv) orig_dsv->Release();
+		for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+			if (orig_rtvs[i]) orig_rtvs[i]->Release();
+		}
+		bb_rtv->Release();
 	}
 }
