@@ -13,6 +13,7 @@
 #include <d3d11_3.h>
 
 #include "Hunting.h"
+#include "HashPicker.h"
 
 #include "log.h"
 #include "Globals.h"
@@ -1104,6 +1105,22 @@ void HackerContext::BeforeDraw(DrawContext &data)
 out_profile:
 	FlushSlotCache(this);
 
+	if (HashPicker::IsCapturing()) {
+		HashPicker::BeginDraw(
+			mHackerDevice->GetPassThroughOrigDevice1(),
+			_orig,
+			data,
+			mCurrentVertexShader,
+			mCurrentPixelShader,
+			mCurrentIndexBuffer,
+			mCurrentVertexBuffers,
+			D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+			data.pick_scope);
+	} else if (G->hunting == HUNTING_MODE_ENABLED && !data.oldPixelShader && G->mPinkingShader &&
+		HashPicker::ShouldHighlightDraw(mCurrentVertexShader, mCurrentPixelShader, mCurrentIndexBuffer)) {
+		data.oldPixelShader = SwitchPSShader(G->mPinkingShader);
+	}
+
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::draw_overhead);
 }
@@ -1115,6 +1132,9 @@ void HackerContext::AfterDraw(DrawContext &data)
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::start(&profiling_state);
+
+	if (data.pick_scope.active)
+		HashPicker::EndDraw(_orig, data.pick_scope);
 
 	if (data.call_info.skip)
 		Profiling::skipped_draw_calls++;

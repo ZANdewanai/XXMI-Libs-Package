@@ -8,6 +8,7 @@
 #include "util.h"
 #include "globals.h"
 #include "Hunting.h"
+#include "HashPicker.h"
 #include "Override.h"
 #include "IniHandler.h"
 #include "CommandList.h"
@@ -285,6 +286,17 @@ void HackerSwapChain::RunFrameActions()
 	// messages, before final Present. We now do this after the shader and
 	// config reloads, so if they have any notices we will see them this
 	// frame (just in case we crash next frame or something).
+	{
+		DXGI_SWAP_CHAIN_DESC sd = {};
+		if (_orig && SUCCEEDED(_orig->GetDesc(&sd))) {
+			HashPicker::OnPresent(
+				mHackerDevice->GetPassThroughOrigDevice1(),
+				mHackerContext->GetPassThroughOrigContext1(),
+				sd.BufferDesc.Width,
+				sd.BufferDesc.Height);
+		}
+	}
+
 	DrawOverlay();
 
 	// This must happen on the same side of the config and shader reloads

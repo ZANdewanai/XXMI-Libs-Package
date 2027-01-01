@@ -149,6 +149,7 @@
     <ClCompile Include="HackerInputLayout.cpp" />
     <ClCompile Include="ReShadeRuntime.cpp" />
     <ClCompile Include="Hunting.cpp" />
+    <ClCompile Include="HashPicker.cpp" />
     <ClCompile Include="IniHandler.cpp" />
     <ClCompile Include="Input.cpp" />
     <ClCompile Include="lock.cpp" />
@@ -229,6 +230,7 @@
     <ClInclude Include="IniConfig.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
+    <ClInclude Include="HashPicker.h" />
     <ClInclude Include="IniHandler.h" />
     <ClInclude Include="Input.h" />
     <ClInclude Include="lock.h" />

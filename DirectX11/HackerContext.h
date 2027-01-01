@@ -12,6 +12,7 @@
 #include "Globals.h"
 #include "DHash64Gpu.h"
 #include "SlotCache.h"
+#include "HashPicker.h"
 
 // {A3046B1E-336B-4D90-9FD6-234BC09B8687}
 DEFINE_GUID(IID_HackerContext,
@@ -38,6 +39,7 @@ struct DrawContext
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
 	DrawCallInfo call_info;
+	PickDrawScope pick_scope;
 
 	DrawContext(DrawCall type,
 			UINT VertexCount, UINT IndexCount, UINT InstanceCount,

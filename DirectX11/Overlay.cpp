@@ -16,6 +16,7 @@
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
+#include "HashPicker.h"
 
 #include <stdexcept>
 
@@ -788,7 +789,7 @@ void Overlay::DrawOverlay(void)
 	Profiling::State profiling_state;
 	HRESULT hr;
 
-	if (G->hunting != HUNTING_MODE_ENABLED && !has_notice && Profiling::mode == Profiling::Mode::NONE)
+	if (G->hunting != HUNTING_MODE_ENABLED && !has_notice && Profiling::mode == Profiling::Mode::NONE && !HashPicker::HasResults())
 		return;
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -823,8 +824,21 @@ void Overlay::DrawOverlay(void)
 				// Bottom of screen
 				CreateInfoString(osdString);
 				strSize = mFont->MeasureString(osdString);
-				textPosition = Vector2(float(mResolution.x - strSize.x) / 2, float(mResolution.y - strSize.y - 10));
+				const float bottomY = float(mResolution.y - strSize.y - 10);
+				textPosition = Vector2(float(mResolution.x - strSize.x) / 2, bottomY);
 				DrawOutlinedString(mFont.get(), osdString, textPosition, DirectX::Colors::LimeGreen);
+
+				const wchar_t* pickHelp = HashPicker::GetHelpLine();
+				const float helpScale = 0.72f;
+				Vector2 helpSize = mFont->MeasureString(pickHelp);
+				const float helpW = helpSize.x * helpScale;
+				const float helpH = helpSize.y * helpScale;
+				const Vector2 helpPos(float(mResolution.x - helpW) / 2.0f, bottomY - helpH - 4.0f);
+				mFont->DrawString(mSpriteBatch.get(), pickHelp, helpPos + Vector2(-1, 0), DirectX::Colors::Black, 0.0f, Vector2::Zero, helpScale);
+				mFont->DrawString(mSpriteBatch.get(), pickHelp, helpPos + Vector2( 1, 0), DirectX::Colors::Black, 0.0f, Vector2::Zero, helpScale);
+				mFont->DrawString(mSpriteBatch.get(), pickHelp, helpPos + Vector2( 0,-1), DirectX::Colors::Black, 0.0f, Vector2::Zero, helpScale);
+				mFont->DrawString(mSpriteBatch.get(), pickHelp, helpPos + Vector2( 0, 1), DirectX::Colors::Black, 0.0f, Vector2::Zero, helpScale);
+				mFont->DrawString(mSpriteBatch.get(), pickHelp, helpPos, DirectX::Colors::Cyan, 0.0f, Vector2::Zero, helpScale);
 			}
 
 			if (has_notice)
@@ -832,6 +846,108 @@ void Overlay::DrawOverlay(void)
 
 			if (Profiling::mode != Profiling::Mode::NONE)
 				DrawProfiling(&y);
+
+			if (HashPicker::HasResults()) {
+				const auto& hits = HashPicker::GetHits();
+				const int idx = HashPicker::GetSelectedIndex();
+				const PickedDrawInfo* hit = HashPicker::GetSelectedHit();
+				if (hit) {
+					std::vector<std::wstring> lines;
+					wchar_t buf[256];
+					int px = -1, py = -1;
+					UINT bbw = 0, bbh = 0;
+					const bool has_coords = HashPicker::GetPickCoords(px, py, bbw, bbh);
+					if (has_coords) {
+						swprintf_s(buf, L"Pick [%d/%Iu] @(%d,%d)%ls #%llu px:%llu", idx + 1, hits.size(), px, py, HashPicker::g_flip_y ? L" [flipY]" : L"", (unsigned long long)hit->draw_order, (unsigned long long)hit->samples_passed);
+						const float cx = (float)px * (float)mResolution.x / (float)bbw;
+						const float cy = (float)py * (float)mResolution.y / (float)bbh;
+						const float box = (float)HashPicker::g_box_size * (float)mResolution.x / (float)bbw;
+						const float half = box * 0.5f;
+						DrawRectangle(cx - half, cy - half, box, 1.5f, 0.0f, 1.0f, 1.0f, 0.95f);
+						DrawRectangle(cx - half, cy + half, box, 1.5f, 0.0f, 1.0f, 1.0f, 0.95f);
+						DrawRectangle(cx - half, cy - half, 1.5f, box, 0.0f, 1.0f, 1.0f, 0.95f);
+						DrawRectangle(cx + half, cy - half, 1.5f, box, 0.0f, 1.0f, 1.0f, 0.95f);
+					} else {
+						swprintf_s(buf, L"Pick [%d/%Iu] #%llu px:%llu", idx + 1, hits.size(), (unsigned long long)hit->draw_order, (unsigned long long)hit->samples_passed);
+					}
+					lines.push_back(buf);
+					swprintf_s(buf, L"%ux%u  idx:%u vtx:%u inst:%u%ls", hit->rt_width, hit->rt_height, hit->index_count, hit->vertex_count, hit->instance_count, hit->is_fullscreen_quad ? L" [FSQ]" : L"");
+					lines.push_back(buf);
+					if (hit->vs_hash) {
+						swprintf_s(buf, L"VS: %016llx", (unsigned long long)hit->vs_hash);
+						lines.push_back(buf);
+					}
+					if (hit->ps_hash) {
+						swprintf_s(buf, L"PS: %016llx", (unsigned long long)hit->ps_hash);
+						lines.push_back(buf);
+					}
+					if (hit->ib_hash) {
+						swprintf_s(buf, L"IB: %08x", hit->ib_hash);
+						lines.push_back(buf);
+					}
+					std::wstring pair;
+					for (int i = 0; i < 8; ++i) {
+						if (!hit->vb_hashes[i])
+							continue;
+						swprintf_s(buf, L"VB%d: %08x", i, hit->vb_hashes[i]);
+						if (pair.empty()) {
+							pair = buf;
+						} else {
+							pair += L"  ";
+							pair += buf;
+							lines.push_back(pair);
+							pair.clear();
+						}
+					}
+					if (!pair.empty()) {
+						lines.push_back(pair);
+						pair.clear();
+					}
+					for (int i = 0; i < 16; ++i) {
+						if (!hit->ps_tex_hashes[i])
+							continue;
+						swprintf_s(buf, L"t%d: %08x", i, hit->ps_tex_hashes[i]);
+						if (pair.empty()) {
+							pair = buf;
+						} else {
+							pair += L"  ";
+							pair += buf;
+							lines.push_back(pair);
+							pair.clear();
+						}
+					}
+					if (!pair.empty())
+						lines.push_back(pair);
+
+					const float panelScale = 0.65f;
+					float line_h = 0.0f;
+					float max_w = 0.0f;
+					for (const auto& l : lines) {
+						Vector2 s = mFont->MeasureString(l.c_str());
+						const float sw = s.x * panelScale;
+						const float sh = s.y * panelScale;
+						if (sw > max_w) max_w = sw;
+						if (sh > line_h) line_h = sh;
+					}
+					const float pad = 8.0f;
+					const float box_w = max_w + pad * 2.0f;
+					const float box_h = line_h * (float)lines.size() + pad * 2.0f;
+					const float box_x = (float)mResolution.x - box_w - 16.0f;
+					const float box_y = 60.0f;
+					DrawRectangle(box_x, box_y, box_w, box_h, 0.0f, 0.0f, 0.0f, 0.72f);
+					float ly = box_y + pad;
+					for (size_t i = 0; i < lines.size(); ++i) {
+						DirectX::XMVECTOR color = (i == 0) ? DirectX::Colors::Cyan : DirectX::Colors::White;
+						const Vector2 lp(box_x + pad, ly);
+						mFont->DrawString(mSpriteBatch.get(), lines[i].c_str(), lp + Vector2(-1, 0), DirectX::Colors::Black, 0.0f, Vector2::Zero, panelScale);
+						mFont->DrawString(mSpriteBatch.get(), lines[i].c_str(), lp + Vector2( 1, 0), DirectX::Colors::Black, 0.0f, Vector2::Zero, panelScale);
+						mFont->DrawString(mSpriteBatch.get(), lines[i].c_str(), lp + Vector2( 0,-1), DirectX::Colors::Black, 0.0f, Vector2::Zero, panelScale);
+						mFont->DrawString(mSpriteBatch.get(), lines[i].c_str(), lp + Vector2( 0, 1), DirectX::Colors::Black, 0.0f, Vector2::Zero, panelScale);
+						mFont->DrawString(mSpriteBatch.get(), lines[i].c_str(), lp, color, 0.0f, Vector2::Zero, panelScale);
+						ly += line_h;
+					}
+				}
+			}
 		}
 		mSpriteBatch->End();
 	}
